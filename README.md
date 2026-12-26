@@ -1,17 +1,10 @@
-<div align="center">
-  <img src="./nexum-hero.svg" alt="Director 2 — verified orchestration and recursive discovery" width="100%" />
+# Director 2
 
-  <p><strong>Tell agents where they can work. Take a module back when the decision is yours.</strong></p>
+Want to take over part of a project while your agents keep working?
+Put that module on hold. Running tasks can finish. New ones wait.
 
-  <p><a href="#five-minute-start">Run the drill</a> · <a href="./docs/module-control.md">Command guide</a> · <a href="#the-discovery-loop">Discovery loop</a> · <a href="https://github.com/NexumCorpus">Nexum Corpus</a></p>
-</div>
-
----
-
-Director 2 is a local Python CLI and dashboard for projects with multiple
-agents. It breaks an objective into modules and dependent tasks. At a fork,
-you get a **Command Packet** with options, tradeoffs and a recommendation.
-You can choose a path or take direct control of the affected modules.
+At a fork, the local Python CLI or dashboard presents a **Command Packet**
+with options, tradeoffs and a recommendation.
 
 ## Five-minute start
 
@@ -23,7 +16,7 @@ python -m director drill
 python -m director drill --release build
 ```
 
-The drill uses a temporary project and a deterministic mock. It exercises
+The [drill](director/drill.py) uses a temporary project and a deterministic mock. It exercises
 the real scheduler, decisions, task runner and file store. It skips provider
 discovery and leaves your normal workspace alone. Only installation needs
 access to a package index if dependencies aren't already available.
