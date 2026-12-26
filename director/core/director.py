@@ -23,6 +23,7 @@ through.
 from __future__ import annotations
 
 import json
+from functools import wraps
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -30,8 +31,8 @@ from ..agents.base import AgentSpec
 from ..agents.runner import SubAgentRunner
 from ..agents.roles import role_names
 from ..config import Config
-from ..errors import (CoherenceBlockedError, ModelError, ModelValidationError,
-                      NotFoundError)
+from ..errors import (CoherenceBlockedError, ConflictError, ModelError,
+                      ModelValidationError, NotFoundError)
 from ..llm.router import LLMRouter
 from ..logging_setup import get_logger
 from ..verify import VerifierRegistry
@@ -41,7 +42,7 @@ from .convictions import (conviction_rank, conviction_read,
                           evaluate_packet_coherence, honest_check,
                           verifier_favored_key)
 from .state import ProjectStore
-from .taskgraph import (detect_cycles, graph_summary, ready_tasks,
+from .taskgraph import (detect_cycles, graph_summary, held_frontier, ready_tasks,
                         refresh_milestones, refresh_statuses)
 from .types import (AgentRun, Artifact, AuditEvent, Charter, CommandOption,
                     CommandPacket, DecisionEvent, Milestone, Module,
@@ -285,7 +286,8 @@ PACKET_SYSTEM = (
     "needs_verify->done|failed|ready|blocked; failed->ready|cancelled; "
     "blocked->ready|pending|cancelled; done->ready|needs_verify (human "
     "reopen). NEVER set status 'running' in a delta - only the runner sets "
-    "running when it actually dispatches an agent. "
+    "running when it actually dispatches an agent. Only ACTIVE modules "
+    "delegate tasks. Leave modules under human command (in_command) alone. "
     "CONVICTION: give every option a 'conviction' describing its relationship "
     "to the proven baseline - 'dogmatic' (conform to the established "
     "pattern/baseline), 'iconoclast' (exceed it; reform the approach), or "
@@ -295,6 +297,15 @@ PACKET_SYSTEM = (
     "or proven - you have not run an external test. State confidence only as "
     "judgement in the description; trusted code attaches verification."
 )
+
+
+def _project_write(method):
+    """Hold the project writer lock across reads, dispatch and persistence."""
+    @wraps(method)
+    def locked(self, project_ref, *args, **kwargs):
+        with self.store.writing(project_ref) as pid:
+            return method(self, pid, *args, **kwargs)
+    return locked
 
 
 class Director:
@@ -320,9 +331,7 @@ class Director:
     # ------------------------------------------------------------ new project
     def new_project(self, name: str, objective: str, *,
                     on_event=None) -> tuple[Project, CommandPacket]:
-        prev_current = self.store.get_current()
-        project = self.store.create(name)
-        try:
+        with self.store.creating(name) as project:
             # Only thread on_event when a sink is present: callers that monkey-
             # patch _plan (tests) expect the standard one-arg signature; passing
             # on_event=None would break them and is a no-op anyway (the gate
@@ -332,25 +341,15 @@ class Director:
             else:
                 plan = self._plan(objective)
             self._ingest_plan(project, objective, plan)
-        except Exception:
-            # Don't leave an empty orphan project as the current selection —
-            # and restore the pointer create() moved, or every subsequent
-            # command dies on a dangling current id (live finding).
-            import shutil
-            shutil.rmtree(self.store.project_dir(project.id),
-                          ignore_errors=True)
-            self.store.set_current(prev_current or "")
-            raise
-        self._audit(project, "plan.created",
-                    f"Plan: {len(project.modules)} modules, "
-                    f"{len(project.tasks)} tasks, "
-                    f"{len(project.milestones)} milestones")
-        packet = self._make_packet(
-            project, trigger="initial_plan",
-            hint="The initial plan was just created. Surface the most "
-                 "consequential posture/approach decision for this project.")
-        refresh_statuses(project)
-        self.store.save(project)
+            self._audit(project, "plan.created",
+                        f"Plan: {len(project.modules)} modules, "
+                        f"{len(project.tasks)} tasks, "
+                        f"{len(project.milestones)} milestones")
+            packet = self._make_packet(
+                project, trigger="initial_plan",
+                hint="The initial plan was just created. Surface the most "
+                     "consequential posture/approach decision for this project.")
+            refresh_statuses(project)
         return project, packet
 
     def _plan(self, objective: str, *, on_event=None) -> PlanOut:
@@ -588,6 +587,9 @@ class Director:
         # measured damage. Set last so no post-processing can overwrite it.
         if context_override is not None:
             packet.context = context_override
+        # A fallback packet has the same project scope as a generated one.
+        if not packet.affected_modules:
+            packet.affected_modules = list(project.modules)
         packet.status = PacketStatus.PRESENTED
         project.packets[packet.id] = packet
         self._audit(project, "packet.presented",
@@ -636,16 +638,67 @@ class Director:
             default_if_deferred="A")
 
     # ------------------------------------------------------------- decisions
+    def _load_for_command(self, project_ref: str, expected_updated_at: str | None) -> Project:
+        """Check the displayed snapshot while holding the project writer lock."""
+        project = self.store.load(project_ref)
+        if expected_updated_at is not None and expected_updated_at != str(project.updated_at):
+            raise ConflictError("project changed. Review the current project before retrying")
+        return project
+
+    @_project_write
+    def control_module(self, project_ref: str, module_ref: str, *,
+                       action: str, rationale: str = "",
+                       expected_updated_at: str | None = None) -> dict:
+        """Explicit handoff of one module. Never answer a packet or dispatch."""
+        project = self._load_for_command(project_ref, expected_updated_at)
+        transitions = {
+            "take": (ModuleStatus.ACTIVE, ModuleStatus.IN_COMMAND),
+            "release": (ModuleStatus.IN_COMMAND, ModuleStatus.ACTIVE),
+            "unfreeze": (ModuleStatus.FROZEN, ModuleStatus.ACTIVE),
+        }
+        if not module_ref or action not in transitions:
+            raise ConflictError("specify a module id and action take, release or unfreeze")
+        matches = [m for m in project.modules.values()
+                   if m.id.startswith(module_ref)]
+        module = project.modules.get(module_ref)
+        if module is None:
+            if len(matches) != 1:
+                raise NotFoundError(f"no unique module matching '{module_ref}'")
+            module = matches[0]
+        source, target = transitions[action]
+        if module.status is not source:
+            raise ConflictError(f"cannot {action} '{module.name}': "
+                                f"expected {source.value}, found {module.status.value}")
+        summary = f"{module.name}: {source.value} -> {target.value}"
+        delta = StateDelta(trigger="manual", summary=summary, payload={
+            "module_updates": [{"module_id": module.id, "status": target.value}],
+            "notes": [rationale] if rationale else []})
+        apply_delta(project, delta, actor="human",
+                    release_command=action == "release")
+        refresh_statuses(project)
+        self.store.save(project)
+        self._audit(project, "module.control", summary, {
+            "action": action, "module_id": module.id, "delta_id": delta.id,
+            "rationale": rationale}, actor="human")
+        return {"module_id": module.id, "module_status": target.value,
+                "summary": summary, "delta_id": delta.id}
+
+    @_project_write
     def decide(self, project_ref: str, packet_id: str, *,
                response: ResponseType = ResponseType.SELECT_OPTION,
                option_key: str = "", rationale: str = "",
-               modifications: str = "") -> dict:
-        project = self.store.load(project_ref)
+               modifications: str = "",
+               expected_updated_at: str | None = None) -> dict:
+        project = self._load_for_command(project_ref, expected_updated_at)
         packet = self._find_packet(project, packet_id)
         if packet.status is not PacketStatus.PRESENTED:
             raise NotFoundError(f"packet {packet.id} is {packet.status.value}, "
                                 f"not open")
 
+        if response not in (ResponseType.SELECT_OPTION, ResponseType.SELECT_AND_MODIFY):
+            # The bridge can send the highlighted option alongside a different
+            # action. A takeover, deferral or rejection is never a vote for it.
+            option_key = modifications = ""
         decision = DecisionEvent(packet_id=packet.id, response_type=response,
                                  selected_key=option_key, rationale=rationale,
                                  modifications=modifications)
@@ -689,21 +742,27 @@ class Director:
         elif response is ResponseType.REJECT_ALL:
             packet.status = PacketStatus.CANCELLED
         elif response is ResponseType.TAKE_COMMAND:
+            active = [mid for mid in dict.fromkeys(packet.affected_modules)
+                      if mid in project.modules
+                      and project.modules[mid].status is ModuleStatus.ACTIVE]
+            result["modules_taken"] = len(active)
+            if not active:
+                result.update(coherence="blocked",
+                              error="no active modules in this packet's scope")
+                self._audit(project, "decision.blocked", result["error"],
+                            {"packet_id": packet.id}, actor="human")
+                return result
+            delta = StateDelta(
+                trigger=decision.id, summary=f"human takes command of {len(active)} module(s)",
+                payload={"module_updates": [
+                    {"module_id": mid, "status": ModuleStatus.IN_COMMAND.value}
+                    for mid in active]})
+            rep = apply_delta(project, delta, actor="human")
+            self._audit(project, "delta.applied", delta.summary,
+                        {"delta_id": delta.id, "module_ids": active}, actor="human")
+            result.update(applied=True, coherence=rep.status, module_ids=active)
             packet.status = PacketStatus.ANSWERED
             packet.answered_at = utcnow()
-            taken = 0
-            for mid in packet.affected_modules:
-                module = project.modules.get(mid)
-                if module and module.status is ModuleStatus.ACTIVE:
-                    delta = StateDelta(trigger=decision.id,
-                                       summary=f"human takes command of {module.name}",
-                                       payload={"module_updates": [
-                                           {"module_id": mid,
-                                            "status": "in_command"}]})
-                    apply_delta(project, delta, actor="human")
-                    taken += 1
-            result["applied"] = taken > 0
-            result["modules_taken"] = taken
 
         project.decisions[decision.id] = decision
         self._audit(project, "decision.recorded",
@@ -736,6 +795,7 @@ class Director:
                 if p.status is PacketStatus.PRESENTED]
 
     # --------------------------------------------------------------- advance
+    @_project_write
     def advance(self, project_ref: str, *, max_tasks: int | None = None,
                 force: bool = False, autonomous: bool = False) -> dict:
         """One bounded work cycle: dispatch ready tasks to parallel verified
@@ -780,7 +840,7 @@ class Director:
                         f"prior crash")
 
         refresh_statuses(project)
-        limit = max_tasks or self.cfg.max_tasks_per_advance
+        limit = max_tasks if max_tasks is not None else self.cfg.max_tasks_per_advance
         # v3 Homeostat: an AUTONOMOUS nervous advance grades its own throughput by
         # valence (fewer tasks under pain; 0 at the latch). Human/force advances
         # (max_tasks given, or not autonomous) are exempt — command outranks. OFF
@@ -788,12 +848,21 @@ class Director:
         if self.cfg.nervous_enabled and autonomous and max_tasks is None:
             limit = min(limit, compute_posture(project.self_state,
                                                cfg=self.cfg).throughput)
+        if limit <= 0:
+            self.store.save(project)
+            return {"status": "idle", "summary": "task limit is zero", "ran": 0}
         if self.cfg.nervous_enabled and self.markers is not None:
             batch = self._advisory_batch(project, limit)
         else:
             batch = ready_tasks(project, limit=limit)
         if not batch:
             self.store.save(project)
+            held = held_frontier(project)
+            if held and not ready_tasks(project):
+                return {"status": "module_hold", "ran": 0,
+                        "held_task_ids": [t.id for t in held],
+                        "summary": f"{len(held)} task(s) waiting on module "
+                                   "control. See director status"}
             return {"status": "idle", "summary": "no ready tasks", "ran": 0}
 
         self._audit(project, "advance.started",
@@ -920,8 +989,11 @@ class Director:
                 if max_cycles is not None and cycles >= max_cycles:
                     return {"status": "stopped", "stop_reason": "max_cycles",
                             "cycles": cycles, "since": since}
-                self.advance(project_ref, autonomous=autonomous)
+                advance = self.advance(project_ref, autonomous=autonomous)
                 cycles += 1
+                if advance["status"] == "idle":
+                    return {"status": "stopped", "stop_reason": "idle",
+                            "cycles": cycles, "since": since}
         finally:
             self._run_since = prev_since
 
@@ -959,6 +1031,8 @@ class Director:
                 and not ready and not running):
             return "done"
         if not ready and not running:
+            if held_frontier(project):
+                return "module_hold"
             return "drained"
         return None
 
@@ -1467,6 +1541,7 @@ class Director:
                                      tags=[task.role])
 
     # ---------------------------------------------------------- human review
+    @_project_write
     def approve_task(self, project_ref: str, task_ref: str) -> dict:
         """Human command: accept a NEEDS_VERIFY task as done."""
         project = self.store.load(project_ref)
@@ -1493,6 +1568,7 @@ class Director:
         raise NotFoundError(f"no unique task matching '{ref}'")
 
     # --------------------------------------------------------------- finalize
+    @_project_write
     def finalize(self, project_ref: str) -> dict:
         project = self.store.load(project_ref)
         arts = [a for a in project.artifacts.values()
@@ -1597,6 +1673,11 @@ class Director:
                         if t.status is TaskStatus.NEEDS_VERIFY]
         failed = [t for t in project.tasks.values()
                   if t.status is TaskStatus.FAILED]
+        held = [project.tasks[tid] for tid in summary["held_task_ids"]]
+        owned = [t for t in held if project.modules[t.module_id].status
+                 is ModuleStatus.IN_COMMAND]
+        frozen = [t for t in held if project.modules[t.module_id].status
+                  is ModuleStatus.FROZEN]
         next_action = "advance"
         if open_pkts:
             pk = open_pkts[0]
@@ -1607,6 +1688,12 @@ class Director:
             next_action = f"approve {needs_verify[0].id[:8]} (or rerun)"
         elif not ready_tasks(project) and summary["done"] == summary["tasks_total"]:
             next_action = "finalize"
+        elif held and not ready_tasks(project):
+            next_action = "modules"
+            if owned:
+                next_action = f"control release {owned[0].module_id}"
+            elif frozen:
+                next_action = f"control unfreeze {frozen[0].module_id}"
         elif failed and not ready_tasks(project):
             # a failed task with no ready work = its dependents are blocked. Don't
             # silently idle (live finding: a research timeout blocked 2 tasks and
@@ -1632,6 +1719,8 @@ class Director:
             "open_packet_ids": [p.id for p in open_pkts],
             "needs_verify_ids": [t.id for t in needs_verify],
             "failed_ids": [t.id for t in failed],
+            "commanded_modules": {m.id: m.name for m in project.modules.values()
+                                  if m.status is ModuleStatus.IN_COMMAND},
             "artifacts": len(project.artifacts),
             "next_action": next_action,
             # `scream` and `health` are ALWAYS present in this dict but are None

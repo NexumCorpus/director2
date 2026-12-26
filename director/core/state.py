@@ -16,11 +16,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from uuid import uuid4
 
 from ..config import Config
-from ..errors import NotFoundError, StateError
+from ..errors import ConflictError, NotFoundError, StateError
 from ..logging_setup import get_logger
 from .types import (Artifact, AuditEvent, Project, decode, encode, utcnow)
 
@@ -33,9 +37,14 @@ _ARTIFACT_EXT = {
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    # Different projects can finish initialization concurrently and update
+    # the same current pointer. Each writer needs its own temporary file.
+    tmp = path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class ProjectStore:
@@ -43,6 +52,7 @@ class ProjectStore:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self._writer = threading.local()
         cfg.ensure_dirs()
 
     # ------------------------------------------------------------------ paths
@@ -56,19 +66,74 @@ class ProjectStore:
         return self.project_dir(project_id) / "journal.jsonl"
 
     # ------------------------------------------------------------------ CRUD
-    def create(self, name: str) -> Project:
+    @contextmanager
+    def writing(self, project_ref: str) -> Iterator[str]:
+        """Serialize a whole load/modify/save operation on a local project.
+
+        Atomic replace alone allows a slow CLI worker to overwrite a decision
+        made in the dashboard. Keep a stable lock file, never unlink it. The
+        OS releases the lock on close or crash. A decision can synchronously
+        call advance again through this store on the same thread.
+        """
+        pid = self._resolve(project_ref)
+        if (pid != Path(pid).name or pid in (".", "..")
+                or not self._snapshot_path(pid).is_file()):
+            raise NotFoundError("invalid project id or missing snapshot")
+        if getattr(self._writer, "project", None) == pid:
+            yield pid
+            return
+        with (self.project_dir(pid) / ".writer.lock").open("a+b") as lock:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise ConflictError(
+                    f"cannot lock project {pid}. Finish any active operation "
+                    "and retry") from exc
+            previous = getattr(self._writer, "project", None)
+            self._writer.project = pid
+            try:
+                yield pid
+            finally:
+                self._writer.project = previous
+
+    @contextmanager
+    def creating(self, name: str) -> Iterator[Project]:
+        """Publish the first snapshot only when the project is ready.
+
+        Until save() atomically installs it, list_projects omits the draft
+        and both load() and writing() reject even its exact id. Journal
+        events can still be recorded during planning. The existing current
+        pointer remains valid if planning or packet generation fails.
+        """
         project = Project(name=name)
         pdir = self.project_dir(project.id)
-        if pdir.exists():
-            raise StateError(f"project dir already exists: {pdir}")
-        (pdir / "artifacts").mkdir(parents=True)
-        self.save(project)
-        self.append_event(project.id, AuditEvent(
-            type="project.created", summary=f"Project '{name}' created",
-            payload={"project_id": project.id}))
+        try:
+            pdir.mkdir()
+        except FileExistsError as exc:
+            raise StateError(f"project dir already exists: {pdir}") from exc
+        try:
+            (pdir / "artifacts").mkdir()
+            self.append_event(project.id, AuditEvent(
+                type="project.created", summary=f"Project '{name}' created",
+                payload={"project_id": project.id}))
+            yield project
+            self.save(project)
+        except Exception:
+            if not self._snapshot_path(project.id).exists():
+                shutil.rmtree(pdir, ignore_errors=True)
+            raise
         self.set_current(project.id)
         log.info("created project %s (%s)", project.id, name)
-        return project
+
+    def create(self, name: str) -> Project:
+        with self.creating(name) as project:
+            return project
 
     def save(self, project: Project) -> None:
         project.updated_at = utcnow()
@@ -86,13 +151,13 @@ class ProjectStore:
         return decode(Project, data)
 
     def _resolve(self, ref: str) -> str:
-        if not ref:
-            raise NotFoundError("empty project reference")
+        if not ref or ref != Path(ref).name or ref in (".", ".."):
+            raise NotFoundError("invalid project reference")
         root = self.cfg.projects_dir
-        if (root / ref).is_dir():
+        if self._snapshot_path(ref).is_file():
             return ref
         matches = [d.name for d in root.iterdir()
-                   if d.is_dir() and d.name.startswith(ref)]
+                   if d.name.startswith(ref) and self._snapshot_path(d.name).is_file()]
         if len(matches) == 1:
             return matches[0]
         if not matches:

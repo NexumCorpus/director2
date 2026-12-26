@@ -74,16 +74,16 @@ class LLMRouter:
         else:
             primary = cfg.detect_backend()
             self.backends = {primary: _build_backend(primary, cfg)}
-            # register every other real backend with a key as failover
+            # A practice session must never register a live fallback.
             for name in ("anthropic", "openai", "xai", "openrouter"):
-                if name != primary and cfg.api_key(name):
+                if primary != "mock" and name != primary and cfg.api_key(name):
                     try:
                         self.backends[name] = _build_backend(name, cfg)
                     except ModelProviderError:
                         continue
             self.primary = primary
         if self.primary == "mock":
-            log.warning("no API keys detected - using MOCK backend "
+            log.warning("using MOCK backend "
                         "(deterministic fixtures, NOT a real model)")
 
     # ------------------------------------------------------------------ info
@@ -365,6 +365,8 @@ class LLMRouter:
         quarantined this session (permanent 402/auth failure) are skipped so a
         dead key isn't hammered on every call (live finding: a credits-exhausted
         OpenRouter fallback was retried on every cycle)."""
+        if self.is_mock:
+            return ["mock"]
         chain = [self.primary]
         chain += [n for n in self.backends if n != self.primary and n != "mock"]
         live = [n for n in chain if n not in self._dead]

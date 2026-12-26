@@ -329,6 +329,7 @@ button.ghost:hover{color:var(--ink);background:var(--surface2)}
 const $=s=>document.querySelector(s), api="/api";
 let CUR=null, OV=null, DG=null, JN=[], sel={}, pendingNew=false, lastRunning=false;
 let CUR_UPDATED=null;   // updated_at of the open project at last render (live-refresh guard)
+let view=0, projectRequest=0, overviewRequest=0;
 let focusedPacket=null; // which packet we've already focused/announced (no re-steal)
 let lastFocus=null;     // element to restore focus to when a dialog closes
 
@@ -446,6 +447,7 @@ function ladderLine(L){
 /* a refresh is safe only when it can't clobber an in-progress decision:
    no option selected-but-uncommitted, and the user isn't typing a rationale */
 function safeRefresh(){
+  if(document.querySelector(".drawer.show,.modal.show"))return false;
   if(document.querySelector(".opt.sel"))return false;
   const ae=document.activeElement;
   if(ae&&(ae.tagName==="INPUT"||ae.tagName==="TEXTAREA"))return false;
@@ -454,7 +456,9 @@ function safeRefresh(){
 
 /* ── overview / rail ── */
 async function loadOverview(){
-  OV=await jget(api+"/overview");
+  const request=++overviewRequest, data=await jget(api+"/overview");
+  if(request!==overviewRequest)return;
+  OV=data;
   $("#backend").textContent="backend · "+OV.backend;
   // live: if the OPEN project changed underneath us (another operator decided/
   // advanced it via the dual-use API), re-render it — but never mid-decision
@@ -493,17 +497,52 @@ async function loadOverview(){
 }
 
 /* ── project view ── */
+function isCurrent(project,frame){
+  return frame===view&&project===CUR&&DG&&DG.id===project;
+}
+function resetView(){
+  // Invalidate controls immediately, including detached DOM nodes and any
+  // pending A -> B -> A response. No stale drawer survives a navigation.
+  ++view;++projectRequest;
+  DG=null;JN=[];CUR_UPDATED=null;sel={};lastFocus=null;focusedPacket=null;
+  pendingNew=false;
+  closeDrawer();
+  $("#modal")?.classList.remove("show");
+}
 async function openProject(id){
+  resetView();
   CUR=id;
+  $("#main").innerHTML="";
   await loadProject();
-  loadOverview();
+  if(CUR===id)loadOverview();
 }
 async function loadProject(){
   if(!CUR)return;
-  DG=await jget(api+"/project/"+CUR);
-  try{JN=await jget(api+"/project/"+CUR+"/journal?n=200");}catch(e){JN=[];}
-  renderProject();
-  CUR_UPDATED=DG&&DG.updated_at||CUR_UPDATED;   // mark the rev we've rendered
+  const id=CUR, request=++projectRequest, path=api+"/project/"+id;
+  try{
+    const [digest,journal]=await Promise.all([
+      jget(path),jget(path+"/journal?n=200").catch(()=>[])]);
+    if(request!==projectRequest||CUR!==id||digest.id!==id)return;
+    ++view;
+    if(DG){lastFocus=null;closeDrawer();}
+    DG=digest;JN=journal;CUR_UPDATED=digest.updated_at;
+    renderProject();
+  }catch(e){if(request===projectRequest)toast(""+e.message,true);}
+}
+async function projectWrite(project,frame,kind,body){
+  if(!isCurrent(project,frame))return;
+  try{
+    const result=await jpost(api+"/project/"+project+"/"+kind,body);
+    // The operation was addressed to the original project. Its completion
+    // must not close a new drawer, reload the new project or claim success there.
+    if(!isCurrent(project,frame))return;
+    if(result.error){
+      toast(result.error,true);
+      if(kind==="control"||kind==="decide")await loadProject();
+      return;
+    }
+    return result;
+  }catch(e){if(isCurrent(project,frame))toast(""+e.message,true);}
 }
 function statusLine(d){
   const s=d.summary||{},bs=s.tasks_by_status||{};
@@ -511,6 +550,8 @@ function statusLine(d){
   const bits=[`${s.done||0}/${s.tasks_total||0} done`];
   if(bs.running)bits.push(`${bs.running} running`);
   if(s.blocked)bits.push(`${s.blocked} blocked`);
+  const held=(s.held_task_ids||[]).length;
+  if(held)bits.push(`${held} waiting on module control`);
   if(open)bits.push(`${open} decision${open>1?"s":""} waiting`);
   return bits.join(" · ");
 }
@@ -530,8 +571,8 @@ function renderProject(){
         persona?` · <span class="persona">${esc(persona)}</span>`:""}</div></div>
       <div class="sp"></div>
       <div class="acts">
-        <button class="ghost" onclick="op('advance')">Advance</button>
-        <button class="ghost" onclick="op('finalize')">Finalize</button>
+        <button class="ghost" onclick="op('advance',${view})">Advance</button>
+        <button class="ghost" onclick="op('finalize',${view})">Finalize</button>
         <button class="ghost" onclick="openDrawer()">Details</button>
       </div>
     </div>
@@ -560,14 +601,17 @@ function narr(ev){let b=SAY[ev.type]||ev.summary||ev.type;
   return b;}
 function buildThread(){
   const msgs=[];
-  (JN||[]).forEach(ev=>{if(ev.actor==="human")return;
+  (JN||[]).forEach(ev=>{if(ev.type==="module.control"){
+      msgs.push({who:"you",t:tval(ev),txt:ev.summary});return;}
+    if(ev.actor==="human")return;
     msgs.push({who:"dir",t:tval(ev),txt:narr(ev)});});
   const pmap={};(DG.packets||[]).forEach(p=>pmap[p.id]=p);
   (DG.decisions||[]).forEach(dec=>{
     const p=pmap[dec.packet_id]||{};
-    const o=(p.options||[]).find(x=>x.key===dec.selected_key);
+    const picked=["select_option","select_and_modify"].includes(dec.response_type);
+    const o=picked&&(p.options||[]).find(x=>x.key===dec.selected_key);
     const rt=(dec.response_type||"").replace(/_/g," ");
-    let line=o?o.label:(dec.selected_key?("Option "+dec.selected_key):
+    let line=o?o.label:(picked&&dec.selected_key?("Option "+dec.selected_key):
       (rt||"decided"));
     msgs.push({who:"you",t:tval(dec),
       txt:line+(dec.rationale?("\n"+dec.rationale):"")});});
@@ -620,7 +664,7 @@ function decisionCard(p){
     opts+=`<div class="opt${isSel?" sel":""}${isRec?" rec":""}" role="radio"
         tabindex="0" aria-checked="${isSel?"true":"false"}" aria-label="${alabel}"
         data-pid="${p.id}" data-key="${o.key}"
-        onclick="pick('${p.id}','${o.key}')" onkeydown="optKey(event,'${p.id}','${o.key}')">
+        onclick="pick('${p.id}','${o.key}')" onkeydown="optKey(event,'${p.id}','${o.key}',${view})">
       <div class="k" aria-hidden="true">${num}</div>
       <div class="spine ${o.conviction||""}" aria-hidden="true" title="${cv?esc(cv[1]):""}"></div>
       <div>${cv?`<div class="cvw">${cv[0]}</div>`:""}
@@ -645,7 +689,8 @@ function pick(pid,key){sel[pid]=key;const dlg=document.getElementById("dlg-"+pid
   dlg.querySelectorAll(".opt").forEach(el=>{const on=el.getAttribute("data-key")===key;
     el.classList.toggle("sel",on);el.setAttribute("aria-checked",on?"true":"false");});}
 /* radio keys: Space selects, Enter selects+commits, arrows move within the group */
-function optKey(e,pid,key){
+function optKey(e,pid,key,frame){
+  if(frame!==view)return;
   if(e.key===" "||e.key==="Spacebar"){e.preventDefault();pick(pid,key);}
   else if(e.key==="Enter"){e.preventDefault();pick(pid,key);decide(pid,"select");}
   else if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();
@@ -659,35 +704,43 @@ function renderComposer(){
   const c=$("#composer");
   if(open.length){
     const p=open[0];
+    const scope=(DG.modules||[]).filter(m=>m.status==="active"&&
+      (p.affected_modules||[]).includes(m.id)).length;
     c.innerHTML=`<div class="cin">
       <input id="rin" aria-label="Your reasoning for this decision (optional)"
         placeholder="Add your reasoning (optional), then commit…"
-        onkeydown="if(event.key==='Enter')decide('${p.id}','select')">
-      <button class="primary" onclick="decide('${p.id}','select')">Commit</button>
+        onkeydown="if(event.key==='Enter')decide('${p.id}','select',${view})">
+      <button class="primary" onclick="decide('${p.id}','select',${view})">Commit</button>
     </div>
     <div class="subacts">
-      <button onclick="decide('${p.id}','defer')">Defer</button>
-      <button onclick="decide('${p.id}','take_command')">Take command</button>
-      <button onclick="decide('${p.id}','reject_all')">Reject all</button>
+      <button onclick="decide('${p.id}','defer',${view})">Defer</button>
+      <button onclick="decide('${p.id}','take_command',${view})" ${scope?"":"disabled"}>
+        Take command (${scope} active)</button>
+      <button onclick="decide('${p.id}','reject_all',${view})">Reject all</button>
     </div>`;
   }else{
+    const s=DG.summary||{};
+    const waiting=(s.held_task_ids||[]).length;
+    const held=waiting&&!(s.tasks_by_status||{}).ready;
     c.innerHTML=`<div class="idle-acts">
-      <button class="primary" onclick="op('advance')">Advance work</button>
-      <button onclick="op('finalize')">Finalize</button>
-      <span class="hint">No decision pending.</span></div>`;
+      ${held?'<button class="primary" onclick="openDrawer()">Review modules</button>':
+        `<button class="primary" onclick="op('advance',${view})">Advance work</button>`}
+      <button onclick="op('finalize',${view})">Finalize</button>
+      <span class="hint">${held?"Waiting on module control.":"No decision pending."}</span></div>`;
   }
 }
 
-async function decide(pid,response){
-  try{
-    const txt=(($("#rin")||{}).value||"").trim();
-    const body={packet_id:pid,response,option_key:sel[pid]||"",rationale:txt};
-    if(response==="select"&&txt)body.modifications=txt;
-    const out=await jpost(api+"/project/"+CUR+"/decide",body);
-    if(out.error)toast(out.error,true);
-    else toast("Committed — "+(out.coherence||"ok")+(out.applied?"":" (held)"));
-    await loadProject();loadOverview();
-  }catch(e){toast(""+e.message,true);}
+async function decide(pid,response,frame=view){
+  if(!isCurrent(CUR,frame)||!DG.packets.some(p=>p.id===pid&&p.status==="presented"))return;
+  const txt=(($("#rin")||{}).value||"").trim();
+  const body={packet_id:pid,response,option_key:response==="select"?sel[pid]||"":"",
+              rationale:txt,expected_updated_at:DG.updated_at};
+  if(response==="select"&&txt)body.modifications=txt;
+  const out=await projectWrite(CUR,frame,"decide",body);
+  if(!out||frame!==view)return;
+  if(out.modules_taken)toast("In command of "+out.modules_taken+" modules. Manage in Details.");
+  else toast("Committed — "+(out.coherence||"ok")+(out.applied?"":" (held)"));
+  await loadProject();loadOverview();
 }
 /* live generation: open an SSE channel and append GENERATION deltas to the
    honestly-labeled pane. A reserved thinking_delta branch is present but dormant
@@ -726,23 +779,38 @@ function openLiveGen(pid){
   };
   liveSrc.onerror=()=>{try{liveSrc.close();}catch(_){}liveSrc=null;};
 }
-async function op(kind,force){
-  try{const out=await jpost(api+"/project/"+CUR+"/"+kind,{force:!!force});
-    if(out.error)toast(out.error,true);else toast(kind+" started…");pollOp();
-  }catch(e){toast(""+e.message,true);}
+async function op(kind,frame){
+  const out=await projectWrite(CUR,frame,kind,{force:false});
+  if(!out||frame!==view)return;
+  toast(kind+" started…");pollOp();
 }
-async function approve(tid){
-  try{await jpost(api+"/project/"+CUR+"/approve",{task_id:tid});
-    toast("Approved");await loadProject();}catch(e){toast(""+e.message,true);}
+async function approve(tid,frame){
+  const out=await projectWrite(CUR,frame,"approve",{task_id:tid});
+  if(!out||frame!==view)return;
+  toast(out.summary||"Approved");await loadProject();
+}
+const moduleAction={active:"take",in_command:"release",frozen:"unfreeze"};
+async function controlModule(project,mid,action,frame){
+  if(!isCurrent(project,frame))return;
+  const m=DG.modules.find(m=>m.id===mid);
+  if(!m||moduleAction[m.status]!==action)return;
+  const out=await projectWrite(project,frame,"control",
+    {module_id:mid,action,expected_updated_at:DG.updated_at});
+  if(!out||!isCurrent(project,frame))return;
+  toast(out.summary+". No work dispatched.");
+  closeDrawer();await loadProject();
 }
 async function pollOp(){
+  const frame=view;
   try{const o=await jget(api+"/op");const be=$("#be");
+    if(frame!==view)return;
     if(o.running){be.textContent="· "+o.kind+" "+(o.elapsed_s|0)+"s";
       lastRunning=true;}
     else{be.textContent="·";
       if(lastRunning){lastRunning=false;
         if(pendingNew&&o.result&&o.result.project){pendingNew=false;
-          toast("Project ready");await loadOverview();openProject(o.result.project);return;}
+          toast("Project ready");openProject(o.result.project);return;}
+        if(!DG||o.project!==CUR)return;
         toast(o.error?("failed: "+o.error):"Cycle complete",!!o.error);
         if(CUR)await loadProject();loadOverview();}}
   }catch(e){}
@@ -763,7 +831,8 @@ function openDrawer(){lastFocus=document.activeElement;drawerPacket=null;renderD
 function openDrawerAt(pid){lastFocus=document.activeElement;drawerPacket=pid;renderDrawer();
   const dw=$("#drawer");dw.classList.add("show");dw.onkeydown=e=>trapKey(e,dw);
   const c=dw.querySelector(".dx");if(c)c.focus();}
-function closeDrawer(){$("#drawer").classList.remove("show");
+function closeDrawer(){const drawer=$("#drawer");
+  drawer.classList.remove("show");drawer.innerHTML="";drawerPacket=null;
   if(lastFocus&&lastFocus.focus)lastFocus.focus();}
 function packetDetail(){
   if(!drawerPacket)return"";
@@ -794,7 +863,19 @@ function renderDrawer(){
       <span><b>${d.artifacts.length}</b> artifacts</span></div>
     ${vhealth(d.integrity)}
     ${ladderLine(d.ladder)}
-    <h4>Milestones</h4>`;
+    <h4>Module control</h4>
+    <div class="disp">Take keeps agents out of a module. Release lets the next cycle run eligible tasks.</div>`;
+  const held=new Set(s.held_task_ids||[]);
+  (d.modules||[]).forEach(m=>{
+    const n=(d.tasks||[]).filter(t=>t.module_id===m.id&&held.has(t.id)).length;
+    const action=moduleAction[m.status];
+    const valid=[d.id,m.id].every(id=>/^[\w-]+$/.test(id));
+    h+=`<div class="row"><span class="g">${esc(m.name)}</span>
+      <span class="st">${esc(m.status)}${n?" · "+n+" waiting":""}</span>
+      ${action&&valid?`<button class="lk" onclick="controlModule('${d.id}','${m.id}','${action}',${view})">
+        ${action[0].toUpperCase()+action.slice(1)}<span class="sr-only"> ${esc(m.name)}</span></button>`:""}</div>`;
+  });
+  h+=`<h4>Milestones</h4>`;
   (d.milestones||[]).forEach(m=>h+=`<div class="row"><span class="g">${esc(m.name)}</span>
     <span class="st">${esc(m.status)}${m.blockers&&m.blockers.length?
     ` · ${m.blockers.length} blocker`:""}</span></div>`);
@@ -802,8 +883,8 @@ function renderDrawer(){
   (d.tasks||[]).forEach(t=>{
     const av=t.artifact_ids.map(a=>`<button class="lk" aria-label="${esc("Open artifact from: "+t.title)}" onclick="showArtifact('${a}')"><span aria-hidden="true">▤</span></button>`).join(" ");
     h+=`<div class="row"><span class="g">${esc(t.title)}</span>
-      <span class="st">${esc(t.status)}</span>${av}
-      ${t.status==="needs_verify"?`<button class="lk" onclick="approve('${t.id}')">approve</button>`:""}</div>`;});
+      <span class="st">${held.has(t.id)?"module hold":esc(t.status)}</span>${av}
+      ${t.status==="needs_verify"?`<button class="lk" onclick="approve('${t.id}',${view})">approve</button>`:""}</div>`;});
   h+=`<h4>Artifacts</h4>`;
   (d.artifacts||[]).forEach(a=>{
     const pc=(a.partial&&a.partial.checks&&a.partial.checks.length)?a.partial.checks.join(", "):"necessary conditions";
@@ -825,14 +906,18 @@ function openModal(){lastFocus=document.activeElement;const m=$("#modal");
   sh.onkeydown=e=>trapKey(e,sh);
   const c=m.querySelector(".sh .ghost");if(c)c.focus();}
 async function showArtifact(aid){
+  const project=CUR,frame=view;
   try{const a=await jget(api+"/project/"+CUR+"/artifact/"+aid);
+    if(!isCurrent(project,frame))return;
     $("#m-title").textContent=a.title;$("#m-body").textContent=a.content;
-    openModal();}catch(e){toast(""+e.message,true);}}
+    openModal();}catch(e){if(isCurrent(project,frame))toast(""+e.message,true);}}
 async function showJournal(){
+  const project=CUR,frame=view;
   try{const j=await jget(api+"/project/"+CUR+"/journal?n=200");
+    if(!isCurrent(project,frame))return;
     $("#m-title").textContent="Chronicle";
     $("#m-body").textContent=j.map(e=>`${(tval(e)||"").slice(0,19)}  ${e.type}  ${e.summary||""}`).join("\n");
-    openModal();}catch(e){toast(""+e.message,true);}}
+    openModal();}catch(e){if(isCurrent(project,frame))toast(""+e.message,true);}}
 /* first-run legend: what the conviction colors and verification tiers MEAN */
 function showLegend(){
   $("#m-title").textContent="Key — convictions & verification";
@@ -857,6 +942,7 @@ function closeModal(){$("#modal").classList.remove("show");
 
 /* new project */
 function showNew(){
+  resetView();
   $("#main").innerHTML=`<div class="newform">
     <h2>New project</h2>
     <input id="nf-name" placeholder="Name">
@@ -867,9 +953,11 @@ function showNew(){
   </div>`;
 }
 async function createProject(){
+  const frame=view;
   const name=($("#nf-name")||{}).value||"",obj=($("#nf-obj")||{}).value||"";
   if(!name.trim()||!obj.trim()){toast("Name and objective required",true);return;}
   try{const out=await jpost(api+"/new",{name,objective:obj});
+    if(frame!==view)return;
     if(out.error){toast(out.error,true);return;}
     pendingNew=true;toast("Planning…");
     $("#main").innerHTML=`<div class="newform"><h2>Drawing up the plan…</h2>
@@ -886,7 +974,9 @@ async function createProject(){
 document.addEventListener("keydown",e=>{
   if(e.key==="Escape"){closeModal();closeDrawer();return;}
   const tag=((document.activeElement||{}).tagName||"");
-  if(/INPUT|TEXTAREA/.test(tag))return;          // don't hijack typing
+  // Enter on Take/Release must activate that button, never the highlighted option.
+  if(e.defaultPrevented||/INPUT|TEXTAREA|BUTTON|SELECT/.test(tag)
+      ||document.querySelector(".drawer.show,.modal.show"))return;
   if(!(CUR&&DG))return;
   const open=(DG.packets||[]).filter(p=>p.status==="presented");
   if(!open.length)return;

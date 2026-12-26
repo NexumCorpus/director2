@@ -1,31 +1,76 @@
 <div align="center">
   <img src="./nexum-hero.svg" alt="Director 2 — verified orchestration and recursive discovery" width="100%" />
 
-  <p><strong>Give complex machine work a commander, a memory, and a grader that can say no.</strong></p>
+  <p><strong>Tell agents where they can work. Take a module back when the decision is yours.</strong></p>
 
-  <p><a href="#five-minute-start">Five-minute start</a> · <a href="#the-command-loop">Command loop</a> · <a href="#the-discovery-loop">Discovery loop</a> · <a href="https://github.com/NexumCorpus">Nexum Corpus</a></p>
+  <p><a href="#five-minute-start">Run the drill</a> · <a href="./docs/module-control.md">Command guide</a> · <a href="#the-discovery-loop">Discovery loop</a> · <a href="https://github.com/NexumCorpus">Nexum Corpus</a></p>
 </div>
 
 ---
 
-Director 2 is a pure-Python, CLI-first orchestration and discovery system. It
-turns an objective into an event-sourced project, dispatches bounded specialists,
-surfaces consequential choices to the human, and verifies agent output before it
-enters durable state.
+Director 2 is a local Python CLI and dashboard for projects with multiple
+agents. It breaks an objective into modules and dependent tasks. At a fork,
+you get a **Command Packet** with options, tradeoffs and a recommendation.
+You can choose a path or take direct control of the affected modules.
 
-Director 2.0 merges two proven systems:
+## Five-minute start
 
-* **Director 1.0** (the command loop): a strategic Director agent owns a
-  project charter, modules, a dependency-aware task graph, milestones, and a
-  risk register — all event-sourced to disk. It dispatches bounded work to
-  specialized subagents and, at consequential branch points, surfaces
-  **Command Packets**: CRPG-style choices with tradeoffs, consequences, and a
-  recommendation. The human is a commander, not an approval button.
-* **Recursive Discovery Engine v11** (the discovery loop): a
-  Builder/Adversary/Synthesizer cycle that proposes candidate code, grounds it
-  in an **isolated sandbox** against trusted oracles, hardens the benchmark
-  suite adversarially, tracks structural novelty, and declares verdicts
-  (`beats`/`matches`/`below` + `fragile`) by recorded rules.
+From this repository with Python 3.11+ in a fresh virtual environment, run
+
+```bash
+python -m pip install .
+python -m director drill
+python -m director drill --release build
+```
+
+The drill uses a temporary project and a deterministic mock. It exercises
+the real scheduler, decisions, task runner and file store. It skips provider
+discovery and leaves your normal workspace alone. Only installation needs
+access to a package index if dependencies aren't already available.
+
+**Try to make Director run work you've taken back.** The drill takes
+Research, Build and Validate, then tries both autonomous and forced work.
+Change which module you release and the result changes.
+
+| After taking command | What actually runs |
+| --- | --- |
+| Run autonomously, then force a cycle | Zero tasks. The scheduler reports `module_hold`. |
+| Release Research, then advance | One survey task. Build stays under your control. |
+| Start over and release Build first | Zero tasks. Build still needs the survey. |
+
+The drill checks the saved project and exits with an error if the handoff
+fails. [See the original counterexample, manual steps and limits](docs/module-control.md).
+
+## The command loop
+
+Normal commands persist state under `~/.director2` or `DIRECTOR_HOME`.
+They can use configured providers. For a practice session, set
+`DIRECTOR_BACKEND=mock` in the shell for **all** commands. In PowerShell use
+`$env:DIRECTOR_BACKEND = "mock"`. In Bash use `export DIRECTOR_BACKEND=mock`.
+The drill above always uses only its own mock.
+
+```bash
+director new "Gallery guide" -o "Plan a gallery tour"
+director status
+director packets
+```
+
+Use the packet and module IDs printed by Director in place of the examples
+below. You can use unique prefixes.
+
+```bash
+director decide PACKET_ID --take-command -r "I want to check the sources"
+director modules
+director control release RESEARCH_ID -r "Delegate the survey"
+director advance
+director tasks --all
+director history
+```
+
+To choose an option instead, use `director decide PACKET_ID --select A`.
+CLI selection can run a work cycle automatically. Taking or releasing a
+module never starts work. The [command guide](docs/module-control.md)
+explains scoped holds, manual review and the dashboard API.
 
 ## Research bench
 
@@ -52,20 +97,7 @@ the spec before the probe.
    Command Packets; auto-advance is bounded and stops while packets are open.
    Even the framework's own prompt evolution requires a human `apply`.
 
-## Five-minute start
-
-```powershell
-# Windows
-powershell -ExecutionPolicy Bypass -File setup.ps1
-# anywhere else
-bash setup.sh
-```
-
-Or manually: `pip install -e ".[dev,mem]"` then `director init`. Needs
-Python 3.11+. State goes to `~/.director2` unless you set `DIRECTOR_HOME`.
-
-No keys? Skip the next step: the whole loop below (`new` → `decide` →
-`advance` → `finalize`, and `evolve run topk`) runs offline on the mock.
+## Provider setup
 
 Set API keys in `.env` (any subset — the router autodetects, prefers
 anthropic > openai > xai > openrouter, and **never silently falls back to
@@ -81,38 +113,26 @@ OPENROUTER_API_KEY=...  # everything else
 With no keys, everything still runs offline on a loudly-labeled deterministic
 mock — useful for tests and dry runs.
 
-## The command loop
-
-```bash
-director new "ISR mesh study" -o "design a defensible sensor-coverage mesh"
-director status                # health + the single next best action
-director decide <packet> -s A  # answer the command packet
-director advance               # parallel verified subagent work cycle
-director tasks / modules / risks / history
-director finalize              # synthesis agent -> final deliverable
-```
-
 ## The Command Bridge (dashboard)
 
 ```bash
 director dashboard --open      # localhost UI + JSON API at :8765
 ```
 
-A single self-contained page (stdlib server, no deps, offline) showing every
-Director operation live, with **command packets as CRPG-style decision
-cards** — options, tradeoffs, consequences, the Director's recommendation,
-commit-with-rationale. The same JSON API drives the UI *and* agent operators
-(`curl`, scripts, Claude) — dual-use by construction: `GET /api/overview`,
-`/api/project/<id>`, `POST /…/decide`, `/…/advance`, `/…/finalize`. Reads
-come off the event-sourced store; writes only through Director; long ops run
-behind a single-op gate so a decision never races a cycle.
-
-Every agent output passes a **verifier chain** (trusted code) before entering
-state. Failures route to `needs_verify` for human judgment (`director
-approve <task>` to override). All state lives under `~/.director2/projects/`
-as JSON snapshot + append-only journal — no database.
+The dashboard runs on loopback. Open **Details → Module control** to take,
+release or unfreeze a single module. A task waiting on your handoff shows a module
+hold. A verification failure may require separate human review with
+`director approve TASK_ID`. Use `director finalize` for a synthesis report
+that includes known gaps. Project snapshots and audit journals are local
+files. Treat the workspace and its API as trusted local resources.
 
 ## The discovery loop
+
+A Builder proposes code, an Adversary looks for counterexamples and a
+Synthesizer chooses the next move. Python oracles grade candidates in
+subprocesses. Results include the measured margin and a `fragile` label
+for close calls. Use trusted inputs and an isolated environment for generated
+code. A subprocess with a timeout is a resource limit.
 
 ```bash
 director evolve domains            # topk, isr_placement, isr_multi, ...
@@ -195,8 +215,9 @@ director/
 ## Tests
 
 ```bash
-python -m pytest          # 541 tests, all offline, sandbox tests use real
-                          # subprocesses with tight timeouts
+python -m pip install -e ".[dev,mem]"
+python -m pytest tests/test_module_control.py tests/test_dashboard.py
+python -m pytest
 ```
 
 CI runs the suite plus the offline quickstart (`init` → `doctor` → `new` →

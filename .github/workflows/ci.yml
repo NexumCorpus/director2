@@ -23,6 +23,8 @@ jobs:
         env:
           DIRECTOR_HOME: ${{ runner.temp }}/d2home
         run: |
+          director drill
+          director drill --release build
           director init
           director doctor
           director new "ci mission" -o "smoke test the command loop"

@@ -5,8 +5,8 @@ milestones, and the risk register. Pure functions over a Project — no IO.
 from __future__ import annotations
 
 from ..logging_setup import get_logger
-from .types import (Milestone, MilestoneStatus, Project, Risk, Task,
-                    TaskStatus, utcnow)
+from .types import (Milestone, MilestoneStatus, ModuleStatus, Project, Risk,
+                    Task, TaskStatus, utcnow)
 
 log = get_logger("taskgraph")
 
@@ -51,17 +51,38 @@ def deps_satisfied(project: Project, task: Task) -> bool:
     return True
 
 
+def module_hold(project: Project, task: Task) -> ModuleStatus | None:
+    """Only ACTIVE modules delegate. A legacy/unassigned task has no owner.
+
+    This is a dispatch constraint, separate from task-level BLOCKED, review
+    and terminal states. Releasing a module must never clear those states.
+    """
+    module = project.modules.get(task.module_id)
+    if module and module.status is not ModuleStatus.ACTIVE:
+        return module.status
+    return None
+
+
+def _dispatchable(project: Project, task: Task) -> bool:
+    return (task.status in _RUNNABLE and module_hold(project, task) is None
+            and deps_satisfied(project, task))
+
+
+def held_frontier(project: Project) -> list[Task]:
+    """Tasks that meet their dependencies but cannot run under module policy."""
+    return [t for t in project.tasks.values() if t.status in _RUNNABLE
+            and module_hold(project, t) is not None and deps_satisfied(project, t)]
+
+
 def refresh_statuses(project: Project) -> int:
-    """PENDING→READY when deps are met; READY→PENDING if a dep regressed.
-    Returns number of transitions."""
+    """Keep PENDING/READY in sync with dependencies and module delegation."""
     flips = 0
     for task in project.tasks.values():
-        if task.status is TaskStatus.PENDING and deps_satisfied(project, task):
-            task.status = TaskStatus.READY
-            task.updated_at = utcnow()
-            flips += 1
-        elif task.status is TaskStatus.READY and not deps_satisfied(project, task):
-            task.status = TaskStatus.PENDING
+        if task.status not in _RUNNABLE:
+            continue
+        target = TaskStatus.READY if _dispatchable(project, task) else TaskStatus.PENDING
+        if target is not task.status:
+            task.status = target
             task.updated_at = utcnow()
             flips += 1
     return flips
@@ -69,10 +90,9 @@ def refresh_statuses(project: Project) -> int:
 
 def ready_tasks(project: Project, *, limit: int | None = None) -> list[Task]:
     """Runnable tasks in stable (created_at, id) order, deps satisfied."""
-    out = [t for t in project.tasks.values()
-           if t.status in _RUNNABLE and deps_satisfied(project, t)]
+    out = [t for t in project.tasks.values() if _dispatchable(project, t)]
     out.sort(key=lambda t: (t.created_at, t.id))
-    return out[:limit] if limit else out
+    return out if limit is None else out[:max(0, limit)]
 
 
 # roles whose results are real only if persisted as artifacts (mirrors the
@@ -145,6 +165,7 @@ def graph_summary(project: Project) -> dict:
     return {
         "tasks_total": len(project.tasks),
         "tasks_by_status": counts,
+        "held_task_ids": [t.id for t in held_frontier(project)],
         "milestones": {m.name: m.status.value for m in project.milestones.values()},
         "open_risks": len(open_risks(project)),
         "open_packets": sum(1 for p in project.packets.values()

@@ -17,6 +17,7 @@ from . import __version__
 from .config import Config
 from .core.director import Director
 from .core.state import ProjectStore
+from .core.taskgraph import module_hold, refresh_statuses
 from .core.types import ResponseType, TaskStatus
 from .errors import DirectorError
 from .evolve.domains import domain_names, get_domain
@@ -62,8 +63,7 @@ class Services:
                                  self.registry, self.runner,
                                  lessons=self.lessons, markers=markers)
         if self.router.is_mock:
-            click.secho("[!] MOCK MODE: no API keys found - deterministic "
-                        "fixtures, not a real model. Set keys in .env.",
+            click.secho("[!] MOCK MODE: deterministic fixtures only.",
                         fg="yellow", err=True)
 
     def resolve_project(self, ref: str | None) -> str:
@@ -114,7 +114,15 @@ def _print_packet(packet) -> None:
                 fg="cyan")
 
 
-@click.group(help=f"Director 2.0 v{__version__} - recursive AI symbiont "
+class _DirectorGroup(click.Group):
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except DirectorError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+
+@click.group(cls=_DirectorGroup, help=f"Director 2.0 v{__version__} - recursive AI symbiont "
                   f"orchestration. Command loop + discovery loop, verified.")
 @click.version_option(__version__, prog_name="director")
 def main() -> None:
@@ -122,6 +130,18 @@ def main() -> None:
 
 
 # ------------------------------------------------------------------ lifecycle
+@main.command()
+@click.option("--release", type=click.Choice(["research", "build"]),
+              default="research", show_default=True,
+              help="Choose which module gets delegated back to agents.")
+def drill(release: str) -> None:
+    """Try Take command in a temporary project with only the mock backend."""
+    from .drill import command_drill
+    click.echo("MOCK | Temporary project. No provider or existing project used.")
+    for line in command_drill(release):
+        click.echo(line)
+
+
 @main.command()
 def init() -> None:
     """Initialize the workspace (~/.director2 or DIRECTOR_HOME)."""
@@ -171,6 +191,11 @@ def status(project: str | None) -> None:
         click.secho(f"OPEN PACKETS: {st['open_packet_ids']}", fg="yellow")
     if st["needs_verify_ids"]:
         click.secho(f"NEEDS REVIEW: {st['needs_verify_ids']}", fg="yellow")
+    for mid, name in st["commanded_modules"].items():
+        click.echo(f"IN COMMAND: {name} ({mid})")
+    if st["held_task_ids"]:
+        click.echo(f"Waiting on module control: {len(st['held_task_ids'])} "
+                   "task(s) with dependencies met")
     click.secho(f"next: director {st['next_action']}", fg="cyan")
 
 
@@ -261,12 +286,14 @@ def bench(arm: str, reps: int, scenario_name: str) -> None:
 def run(project: str | None, cycles: int | None) -> None:
     """Run the bounded autonomous loop: advance(autonomous=True) until a
     declared stop condition fires (tamper / open packet or latch / budget /
-    done / drained)."""
+    module hold / done / drained)."""
     svc = _services()
     ref = svc.resolve_project(project)
     out = svc.director.run(ref, autonomous=True, max_cycles=cycles)
     click.echo(f"[{out['status']}] stop_reason={out['stop_reason']} "
                f"cycles={out['cycles']}")
+    if out["stop_reason"] == "module_hold":
+        click.echo("See director status for module control and the next action.")
     p = svc.store.load(ref)
     open_pkts = [pk for pk in p.packets.values()
                  if pk.status.value == "presented"]
@@ -308,6 +335,10 @@ def decide(packet: str, select: str, modify: str, rationale: str,
            defer_: bool, reject_all: bool, take_command: bool,
            project: str | None) -> None:
     """Answer a command packet (the human command moment)."""
+    if sum((bool(select), defer_, reject_all, take_command)) != 1 or (modify and not select):
+        raise click.ClickException(
+            "choose one: --select KEY [--modify], --defer, --reject-all, "
+            "--take-command")
     svc = _services()
     if defer_:
         response = ResponseType.DEFER
@@ -317,23 +348,33 @@ def decide(packet: str, select: str, modify: str, rationale: str,
         response = ResponseType.TAKE_COMMAND
     elif select and modify:
         response = ResponseType.SELECT_AND_MODIFY
-    elif select:
-        response = ResponseType.SELECT_OPTION
     else:
-        raise click.ClickException(
-            "choose one: --select KEY [--modify], --defer, --reject-all, "
-            "--take-command")
+        response = ResponseType.SELECT_OPTION
     out = svc.director.decide(svc.resolve_project(project), packet,
                               response=response, option_key=select,
                               rationale=rationale, modifications=modify)
+    if out.get("error"):
+        raise click.ClickException(f"blocked: {out['error']}. The packet stays open.")
     click.echo(f"decision {out['decision_id']} recorded "
                f"(applied={out['applied']}, coherence={out['coherence']})")
-    if out.get("error"):
-        click.secho(f"blocked: {out['error']}", fg="yellow")
-        click.echo("the packet stays open - pick another option, or fix and "
-                   "re-decide")
+    if out.get("modules_taken"):
+        click.echo(f"In command of {out['modules_taken']} module(s). "
+                   "See director status to hand one back.")
     if out.get("follow_up") and out["follow_up"] != "none":
         click.echo(out["follow_up"])
+
+
+@main.command()
+@click.argument("action", type=click.Choice(["take", "release", "unfreeze"]))
+@click.argument("module")
+@click.option("--project", default=None)
+@click.option("--rationale", "-r", default="", help="Record why in the journal.")
+def control(action: str, module: str, project: str | None, rationale: str) -> None:
+    """Take, release or unfreeze one MODULE by id or unique prefix. Runs no agents."""
+    svc = _services()
+    out = svc.director.control_module(svc.resolve_project(project), module,
+                                      action=action, rationale=rationale)
+    click.echo(out["summary"] + ". No work dispatched.")
 
 
 @main.command()
@@ -353,13 +394,17 @@ def tasks(project: str | None, show_all: bool) -> None:
     """List tasks with dependencies and verifier gates."""
     svc = _services()
     p = svc.store.load(svc.resolve_project(project))
+    refresh_statuses(p)
     for t in sorted(p.tasks.values(), key=lambda x: (x.created_at, x.id)):
         if not show_all and t.status is TaskStatus.DONE:
             continue
         deps = f" deps={[d[:6] for d in t.depends_on]}" if t.depends_on else ""
         err = f"  !{t.error[:60]}" if t.error else ""
+        hold = module_hold(p, t)
+        gate = (f" [{p.modules[t.module_id].name}: {hold.value}]"
+                if hold and t.status is TaskStatus.PENDING else "")
         click.echo(f"{t.id}  [{t.status.value:>12}] {t.role:<10} "
-                   f"{t.title}{deps}{err}")
+                   f"{t.title}{gate}{deps}{err}")
 
 
 @main.command()
@@ -636,11 +681,11 @@ def hooks_fo2_compile(json_file: str, out: str, name: str | None) -> None:
 def hooks_add(hook: str, project: str | None) -> None:
     """Inject the hook's task templates into a project."""
     svc = _services()
-    p = svc.store.load(svc.resolve_project(project))
-    created = inject_hook_tasks(p, get_hook(hook))
-    from .core.taskgraph import refresh_statuses
-    refresh_statuses(p)
-    svc.store.save(p)
+    with svc.store.writing(svc.resolve_project(project)) as pid:
+        p = svc.store.load(pid)
+        created = inject_hook_tasks(p, get_hook(hook))
+        refresh_statuses(p)
+        svc.store.save(p)
     click.echo(f"added {len(created)} tasks from '{hook}' to {p.id}")
 
 

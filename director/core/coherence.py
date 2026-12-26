@@ -76,7 +76,8 @@ class CoherenceReport:
 
 
 def coherence_pass(project: Project, delta: StateDelta, *,
-                   actor: str = "director") -> CoherenceReport:
+                   actor: str = "director",
+                   release_command: bool = False) -> CoherenceReport:
     """Validate a proposed delta against project invariants. Read-only."""
     rep = CoherenceReport()
     payload = delta.payload or {}
@@ -107,6 +108,14 @@ def coherence_pass(project: Project, delta: StateDelta, *,
             if target is ModuleStatus.IN_COMMAND and actor != "human":
                 rep.conflicts.append(
                     f"module '{module.name}': IN_COMMAND requires human actor")
+            # Packet selection also runs as "human". Its proposed delta
+            # must not quietly hand a commander's module back to an agent.
+            if (module.status is ModuleStatus.IN_COMMAND
+                    and target is not ModuleStatus.IN_COMMAND
+                    and not (actor == "human" and release_command)):
+                rep.conflicts.append(
+                    f"module '{module.name}' is under human command. "
+                    f"Use director control release {mid} first")
             if module.status is ModuleStatus.COMPLETED and \
                     target is ModuleStatus.ACTIVE:
                 rep.warnings.append(f"reopening completed module '{module.name}'")
@@ -206,10 +215,12 @@ def coherence_pass(project: Project, delta: StateDelta, *,
 
 
 def apply_delta(project: Project, delta: StateDelta, *,
-                actor: str = "director") -> CoherenceReport:
+                actor: str = "director",
+                release_command: bool = False) -> CoherenceReport:
     """Coherence-check then mutate. Raises CoherenceBlockedError on conflicts
     (after stamping the delta blocked)."""
-    rep = coherence_pass(project, delta, actor=actor)
+    rep = coherence_pass(project, delta, actor=actor,
+                         release_command=release_command)
     if rep.blocked:
         delta.status = "blocked"
         project.deltas[delta.id] = delta

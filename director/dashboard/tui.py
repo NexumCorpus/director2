@@ -80,6 +80,11 @@ def render_project(d: dict, *, color: bool = True) -> str:
     lines.append(f"  tasks {s.get('done', 0)}/{s.get('tasks_total', 0)} done"
                  f" · {bs.get('running', 0)} running"
                  f" · {s.get('blocked', 0)} blocked")
+    if s.get("held_task_ids"):
+        lines.append(f"  waiting on module control: {len(s['held_task_ids'])}")
+    for module in d.get("modules", []):
+        if module.get("status") == "in_command":
+            lines.append(f"  in command: {module['name']} [{module['id']}]")
     lad = d.get("ladder") or {}
     if isinstance(lad, dict) and sum(lad.values()):
         bits = []

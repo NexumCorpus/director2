@@ -3,9 +3,12 @@ path, and HTTP routing — all on the mock backend, no real network beyond a
 loopback server bound to an ephemeral port."""
 
 import json
+import shutil
+import subprocess
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -175,6 +178,85 @@ def test_http_decide_roundtrip(live):
                     "option_key": packet.recommendation_key
                     or packet.options[0].key, "rationale": "http"})
     assert s == 200 and "decision_id" in out
+
+
+def test_http_take_and_return_one_module(live):
+    hub, base = live
+    project, packet = hub.director.new_project("Guide", "Plan a gallery tour")
+    path = "/api/project/" + project.id
+    code, take = _post(base, path + "/decide", {
+        "packet_id": packet.id, "response": "take_command", "option_key": "A"})
+    assert code == 200 and take["modules_taken"] == 3
+    _, held = _get(base, path)
+    assert held["decisions"][-1]["selected_key"] == ""
+    assert len(held["summary"]["held_task_ids"]) == 1
+    mid = next(m["id"] for m in held["modules"] if m["name"] == "Research")
+    assert [t["status"] for t in held["tasks"] if t["module_id"] == mid] == ["pending"]
+    release = {"module_id": mid, "action": "release"}
+    code, out = _post(base, path + "/control", release)
+    assert code == 200 and out["module_status"] == "active"
+    assert not hub.store.load(project.id).runs
+    assert _post(base, path + "/control", release)[0] == 409
+    assert _post(base, path + "/control", {})[0] == 400
+    assert _post(base, path + "/control", {"module_id": "zzz", "action": "take"})[0] == 404
+    assert not hub.op_state()["running"]
+    _, active = _get(base, path)
+    assert active["summary"]["tasks_by_status"]["ready"] == 1
+    assert _post(base, path + "/control", {"module_id": mid, "action": "take"})[0] == 200
+    assert hub.director.advance(project.id, force=True)["ran"] == 0
+
+
+def test_gate_covers_the_whole_decision_and_all_other_writers(hub, monkeypatch):
+    project, packet = hub.director.new_project("Guide", "Plan a gallery tour")
+    original = hub.director.decide
+    def during_decide(*args, **kwargs):
+        assert hub.start_background("advance", project.id, lambda: None)["status"] == 409
+        assert hub.control(project.id, {"module_id": next(iter(project.modules)),
+                                        "action": "take"})["status"] == 409
+        return original(*args, **kwargs)
+    monkeypatch.setattr(hub.director, "decide", during_decide)
+    out = hub.decide(project.id, {"packet_id": packet.id, "response": "take_command"})
+    assert out["applied"] and not hub.op_state()["running"]
+
+
+def test_http_controls_respect_inflight_advance(live):
+    hub, base = live
+    project, packet = hub.director.new_project("Guide", "Plan a gallery tour")
+    path = "/api/project/" + project.id
+    hub._begin("advance", project.id)
+    try:
+        assert _post(base, path + "/control", {
+            "module_id": next(iter(project.modules)), "action": "take"})[0] == 409
+        assert _post(base, path + "/approve", {
+            "task_id": next(iter(project.tasks))})[0] == 409
+    finally:
+        hub._finish()
+    assert not hub.store.load(project.id).deltas
+
+
+def test_http_rejects_a_stale_view_even_after_ownership_cycles_back(live):
+    hub, base = live
+    p, packet = hub.director.new_project("Guide", "Plan a gallery tour")
+    path = "/api/project/" + p.id
+    _, before = _get(base, path)
+    mid = before["modules"][0]["id"]
+    take = {"action": "take", "module_id": mid,
+            "expected_updated_at": before["updated_at"]}
+    assert _post(base, path + "/control", take)[0] == 200
+    assert _post(base, path + "/control", {"action": "release", "module_id": mid})[0] == 200
+    assert _post(base, path + "/control", take)[0] == 409
+    assert _post(base, path + "/decide", {
+        "packet_id": packet.id, "response": "take_command",
+        "expected_updated_at": before["updated_at"]})[0] == 409
+    after = hub.store.load(p.id)
+    assert len(after.deltas) == 2 and not after.decisions and not after.runs
+    assert after.modules[mid].status.value == "active"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="dashboard JS test needs Node")
+def test_dashboard_navigation_and_late_responses():
+    subprocess.run(["node", str(Path(__file__).with_name("dashboard_control.cjs"))],
+                   input=INDEX_HTML, encoding="utf-8", check=True, timeout=15)
 
 
 def test_index_html_self_contained():

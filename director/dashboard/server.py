@@ -12,10 +12,11 @@ Claude, scripts — which is the point: dual-use by construction):
     GET  /api/op                            background-operation state
     POST /api/new                           {name, objective}  -> background op
     POST /api/project/<id>/decide           {packet_id, option_key, rationale,
-                                             modifications?, response?}
+                                             modifications?, response?, expected_updated_at?}
     POST /api/project/<id>/advance          {force?}      -> background op
     POST /api/project/<id>/finalize                       -> background op
     POST /api/project/<id>/approve          {task_id}
+    POST /api/project/<id>/control          {module_id, action, rationale?, expected_updated_at?}
 
 Design rules: reads come straight off the event-sourced store (no new
 state); writes go ONLY through Director methods — the dashboard cannot
@@ -36,7 +37,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..config import Config
 from ..core.types import ResponseType, encode, utcnow
-from ..errors import DirectorError, NotFoundError
+from ..errors import ConflictError, DirectorError, NotFoundError
 from ..logging_setup import get_logger
 from .ui import INDEX_HTML
 
@@ -179,11 +180,14 @@ class BridgeHub:
         from ..core.convictions import (conviction_rank, conviction_read,
                                         evaluate_packet_coherence,
                                         honest_check)
-        from ..core.taskgraph import graph_summary, milestone_blockers
+        from ..core.taskgraph import (graph_summary, milestone_blockers,
+                                      refresh_statuses)
+        refresh_statuses(p)
         tasks = []
         for t in p.tasks.values():
             tasks.append({
                 "id": t.id, "title": t.title, "role": t.role,
+                "module_id": t.module_id,
                 "status": t.status.value, "depends_on": list(t.depends_on),
                 "verifiers": list(t.verifiers),
                 "artifact_ids": list(t.artifact_ids),
@@ -320,22 +324,43 @@ class BridgeHub:
                          name=f"bridge-{kind}").start()
         return {"status": "started", "kind": kind, "project": pid}
 
+    def _write(self, kind: str, pid: str, fn) -> dict:
+        # Checking "running" then dropping the lock before saving left a
+        # window for an advance to overwrite a human's command.
+        if not self._begin(kind, pid):
+            return {"error": "operation in progress. Try again when it finishes.",
+                    "status": 409}
+        try:
+            result = fn()
+        except Exception as exc:
+            self._finish(error=str(exc))
+            raise
+        self._finish(result=result)
+        return result
+
+    def control(self, pid: str, body: dict) -> dict:
+        if not isinstance(body, dict):
+            raise DirectorError("expected a module control request object")
+        module_id, action = body.get("module_id"), body.get("action")
+        if not isinstance(module_id, str) or action not in ("take", "release", "unfreeze"):
+            raise DirectorError("supply module_id and action take, release or unfreeze")
+        return self._write("control", pid, lambda: self.director.control_module(
+            pid, module_id, action=action, rationale=str(body.get("rationale", "")),
+            expected_updated_at=body.get("expected_updated_at")))
+
     def decide(self, pid: str, body: dict) -> dict:
-        with self._lock:
-            if self._op["running"]:
-                return {"error": f"operation '{self._op['kind']}' running - "
-                                 f"decide after it completes", "status": 409}
         response = _RESPONSE_TYPES.get(str(body.get("response", "select")))
         if response is None:
             raise DirectorError(f"unknown response '{body.get('response')}'")
         if response is ResponseType.SELECT_OPTION and \
                 body.get("modifications"):
             response = ResponseType.SELECT_AND_MODIFY
-        return self.director.decide(
+        return self._write("decide", pid, lambda: self.director.decide(
             pid, str(body.get("packet_id", "")), response=response,
             option_key=str(body.get("option_key", "")),
             rationale=str(body.get("rationale", "")),
-            modifications=str(body.get("modifications", "")))
+            modifications=str(body.get("modifications", "")),
+            expected_updated_at=body.get("expected_updated_at")))
 
 
 # --------------------------------------------------------------------- server
@@ -508,12 +533,19 @@ class _Handler(BaseHTTPRequestHandler):
                     out.get("status"), int) else 202, out)
             elif m := re.fullmatch(r"/api/project/([\w-]+)/approve", path):
                 body = self._body()
-                self._send(200, self.hub.director.approve_task(
-                    m.group(1), str(body.get("task_id", ""))))
+                pid = m.group(1)
+                out = self.hub._write("approve", pid, lambda:
+                    self.hub.director.approve_task(pid, str(body.get("task_id", ""))))
+                self._send(409 if out.get("status") == 409 else 200, out)
+            elif m := re.fullmatch(r"/api/project/([\w-]+)/control", path):
+                out = self.hub.control(m.group(1), self._body())
+                self._send(409 if out.get("status") == 409 else 200, out)
             else:
                 self._send(404, {"error": f"no route {path}"})
         except NotFoundError as exc:
             self._send(404, {"error": str(exc)})
+        except ConflictError as exc:
+            self._send(409, {"error": str(exc)})
         except DirectorError as exc:
             self._send(400, {"error": str(exc)})
         except Exception as exc:                              # noqa: BLE001
